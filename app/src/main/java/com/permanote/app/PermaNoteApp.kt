@@ -23,4 +23,9 @@ class PermaNoteApp : Application() {
         // Re-arm alarms in case the app was force-stopped (which clears them).
         appScope.launch { engine.restoreAll(fromBoot = false) }
     }
+
+    /** Notifications were just allowed: post what should already be in the shade. */
+    fun repostAll() {
+        appScope.launch { engine.restoreAll(fromBoot = true) }
+    }
 }

@@ -10,6 +10,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -51,7 +53,7 @@ interface FolderDao {
     suspend fun delete(folder: Folder)
 }
 
-@Database(entities = [Note::class, Folder::class], version = 1, exportSchema = false)
+@Database(entities = [Note::class, Folder::class], version = 2, exportSchema = false)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
@@ -59,6 +61,19 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         fun build(context: Context): AppDatabase =
-            Room.databaseBuilder(context, AppDatabase::class.java, "permanote.db").build()
+            Room.databaseBuilder(context, AppDatabase::class.java, "permanote.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
+
+        /** Adds completedAt; notes that already went off in the past count as done. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE notes ADD COLUMN completedAt INTEGER")
+                db.execSQL(
+                    "UPDATE notes SET completedAt = triggerAt WHERE status = 'IDLE' AND triggerAt IS NOT NULL " +
+                        "AND triggerAt < CAST(strftime('%s', 'now') AS INTEGER) * 1000",
+                )
+            }
+        }
     }
 }

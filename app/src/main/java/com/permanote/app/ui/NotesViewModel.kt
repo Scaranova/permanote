@@ -21,10 +21,14 @@ class NotesViewModel(app: Application) : AndroidViewModel(app) {
     val tags = engine.notes.observeTags()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    suspend fun load(id: Long): Note? = engine.notes.get(id)
-
-    fun save(note: Note) = viewModelScope.launch { engine.save(note) }
+    fun save(note: Note, showNow: Boolean = false) = viewModelScope.launch {
+        val id = engine.save(note)
+        if (showNow) engine.force(id)
+    }
     fun delete(id: Long) = viewModelScope.launch { engine.delete(id) }
+    fun deleteNotes(notes: List<Note>) = viewModelScope.launch { notes.forEach { engine.delete(it.id) } }
+    fun restore(notes: List<Note>) = viewModelScope.launch { engine.restore(notes) }
+    fun moveToFolder(noteId: Long, folderId: Long?) = viewModelScope.launch { engine.moveToFolder(noteId, folderId) }
     fun force(id: Long) = viewModelScope.launch { engine.force(id) }
     fun close(id: Long) = viewModelScope.launch { engine.close(id) }
     fun setEnabled(id: Long, enabled: Boolean) = viewModelScope.launch { engine.setEnabled(id, enabled) }

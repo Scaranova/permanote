@@ -12,6 +12,10 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.core.content.ContextCompat
 import com.permanote.app.R
 import com.permanote.app.data.DismissMode
@@ -50,15 +54,14 @@ class Notifier(private val context: Context) {
             .setDeleteIntent(actionIntent(ACTION_DISMISSED, note.id))
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setColor(HOT_COLOR)
             .setOngoing(note.isPinned)
             .setAutoCancel(false)
             .setSilent(!alert)
             .setWhen(note.triggerAt ?: System.currentTimeMillis())
             .setShowWhen(note.triggerAt != null)
-        if (note.body.isNotBlank()) {
-            builder.setContentText(note.body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(note.body))
-        }
+        if (note.body.isNotBlank()) builder.setContentText(note.body)
+        asConversation(builder, note, note.body.ifBlank { note.title.ifBlank { "(untitled)" } })
         note.tag?.takeIf { it.isNotBlank() }?.let {
             builder.setGroup(groupKey(it)).setSubText("#$it")
         }
@@ -80,21 +83,59 @@ class Notifier(private val context: Context) {
     fun postReminder(note: Note, kind: Int, offsetMin: Int) {
         if (!canPost()) return
         val due = note.triggerAt?.let { TIME_FORMAT.format(Instant.ofEpochMilli(it)) } ?: ""
-        val notification = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+        val builder = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
             .setSmallIcon(R.drawable.ic_stat_note)
             .setContentTitle("In ${formatOffset(offsetMin)}: ${note.title}")
             .setContentText("Due $due")
             .setContentIntent(openAppIntent(note.id))
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
-            .build()
-        compat.notify(noteNotificationId(note.id) + kind, notification)
+        asConversation(builder, note, "In ${formatOffset(offsetMin)} · due $due")
+        compat.notify(noteNotificationId(note.id) + kind, builder.build())
     }
 
     fun cancelNote(noteId: Long, includeReminders: Boolean = true) {
         val base = noteNotificationId(noteId)
         compat.cancel(base)
-        if (includeReminders) cancelReminders(noteId)
+        if (includeReminders) {
+            cancelReminders(noteId)
+            // Nothing of this note is showing any more: drop its shortcut from the launcher menu.
+            ShortcutManagerCompat.removeDynamicShortcuts(context, listOf(shortcutId(noteId)))
+        }
+    }
+
+    /**
+     * Makes the notification a conversation of its own, one per note.
+     *
+     * Android 16 force-groups every notification of an app under one "aggregate" bundle, even
+     * notifications given distinct groups or summaries (`notification_force_grouping`,
+     * `notification_force_group_singletons`). Conversations are exempt, so each note gets a
+     * long-lived shortcut and a MessagingStyle and shows as its own entry. Measured on Android 16:
+     * without the shortcut the notification is grouped again; pinned (ongoing) notes and 20 notes
+     * at once stay separate.
+     */
+    private fun asConversation(builder: NotificationCompat.Builder, note: Note, text: String) {
+        val title = note.title.ifBlank { "(untitled)" }
+        val icon = IconCompat.createWithResource(context, R.drawable.ic_stat_note)
+        val who = Person.Builder().setName(title).setKey(shortcutId(note.id)).setIcon(icon).build()
+        val open = Intent(context, MainActivity::class.java)
+            .setAction(Intent.ACTION_VIEW)
+            .setData(Uri.parse("permanote://open/${note.id}"))
+            .putExtra(EXTRA_NOTE_ID, note.id)
+        val shortcut = ShortcutInfoCompat.Builder(context, shortcutId(note.id))
+            .setShortLabel(title.take(25))
+            .setLongLabel(title)
+            .setIcon(icon)
+            .setPerson(who)
+            .setLongLived(true)
+            .setIntent(open)
+            .build()
+        ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        builder.setShortcutId(shortcut.id)
+            .setStyle(
+                NotificationCompat.MessagingStyle(ME)
+                    .addMessage(text, note.triggerAt ?: System.currentTimeMillis(), who),
+            )
     }
 
     fun cancelReminders(noteId: Long) {
@@ -168,12 +209,16 @@ class Notifier(private val context: Context) {
 
         /** Notification ids per note: base = the note, base + k = its k-th reminder. */
         const val IDS_PER_NOTE = 16
+        /** Matches the "showing" end of the urgency heat scale in the UI. */
+        private const val HOT_COLOR = 0xFFFF5A2A.toInt()
         private const val SUMMARY_TAG = "group-summary"
 
         private val TIME_FORMAT =
             DateTimeFormatter.ofPattern("EEE d MMM, HH:mm").withZone(ZoneId.systemDefault())
 
         fun noteNotificationId(noteId: Long): Int = (noteId * IDS_PER_NOTE).toInt()
+        private fun shortcutId(noteId: Long) = "note-$noteId"
+        private val ME = Person.Builder().setName("PermaNote").build()
         private fun summaryId(tag: String): Int = tag.hashCode()
         private fun groupKey(tag: String) = "tag:$tag"
 

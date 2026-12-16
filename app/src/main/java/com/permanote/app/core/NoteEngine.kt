@@ -6,14 +6,11 @@ import com.permanote.app.data.DismissMode
 import com.permanote.app.data.Folder
 import com.permanote.app.data.Note
 import com.permanote.app.data.NoteStatus
-import com.permanote.app.data.RepeatRule
 import com.permanote.app.data.effectiveTrigger
 import com.permanote.app.notify.AlarmScheduler
 import com.permanote.app.notify.Notifier
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.time.Instant
-import java.time.ZoneId
 
 /**
  * Single source of truth: every state change goes through here, gets written to the database,
@@ -34,14 +31,25 @@ class NoteEngine(context: Context, db: AppDatabase) {
     suspend fun save(note: Note): Long = mutex.withLock {
         val old = if (note.id != 0L) notes.get(note.id) else null
         val keepShowing = old != null && old.status == NoteStatus.SHOWING && old.triggerAt == note.triggerAt
-        val trigger = note.triggerAt
+        // A repeating note whose time has passed (edited after it went off, or switched back on later)
+        // moves to its next occurrence instead of falling silent.
+        val trigger = note.triggerAt?.let { t ->
+            if (t <= now() && note.enabled && !keepShowing) nextOccurrence(t, note.repeat, now()) ?: t else t
+        }
+        // An edit that leaves the time alone keeps a snooze under way.
+        val snooze = old?.snoozedUntil?.takeIf { it > now() && note.enabled && old.triggerAt == note.triggerAt }
         val status = when {
             !note.enabled -> NoteStatus.IDLE
             keepShowing -> NoteStatus.SHOWING
             trigger != null && trigger > now() -> NoteStatus.SCHEDULED
             else -> NoteStatus.IDLE
         }
-        val toSave = note.copy(status = status, snoozedUntil = null)
+        val toSave = note.copy(
+            triggerAt = trigger,
+            status = status,
+            snoozedUntil = snooze,
+            completedAt = if (status == NoteStatus.IDLE) note.completedAt else null,
+        )
         val id = if (note.id == 0L) notes.insert(toSave) else note.id.also { notes.update(toSave) }
         sync(toSave.copy(id = id), alert = false)
         refreshGroups()
@@ -66,6 +74,20 @@ class NoteEngine(context: Context, db: AppDatabase) {
         notifier.cancelNote(id)
         notes.delete(note)
         refreshGroups()
+    }
+
+    /** Puts deleted notes back exactly as they were (undo). */
+    suspend fun restore(deleted: List<Note>) = mutex.withLock {
+        for (note in deleted) {
+            notes.insert(note)
+            sync(note, alert = false)
+        }
+        refreshGroups()
+    }
+
+    suspend fun moveToFolder(id: Long, folderId: Long?) = mutex.withLock {
+        val note = notes.get(id) ?: return@withLock
+        notes.update(note.copy(folderId = folderId))
     }
 
     suspend fun addFolder(name: String) {
@@ -101,6 +123,7 @@ class NoteEngine(context: Context, db: AppDatabase) {
         val snoozed = note.copy(
             status = NoteStatus.SCHEDULED,
             snoozedUntil = now() + minutes * 60_000L,
+            completedAt = null,
         )
         notes.update(snoozed)
         sync(snoozed, alert = false)
@@ -152,7 +175,7 @@ class NoteEngine(context: Context, db: AppDatabase) {
     // ---- Internals (caller holds the mutex) ---------------------------------------------
 
     private suspend fun show(note: Note, alert: Boolean) {
-        val showing = note.copy(status = NoteStatus.SHOWING, snoozedUntil = null)
+        val showing = note.copy(status = NoteStatus.SHOWING, snoozedUntil = null, completedAt = null)
         notes.update(showing)
         scheduler.cancelAll(note.id)
         notifier.cancelReminders(note.id)
@@ -163,9 +186,9 @@ class NoteEngine(context: Context, db: AppDatabase) {
         notifier.cancelNote(note.id)
         val next = nextOccurrence(note)
         val closed = if (next != null) {
-            note.copy(triggerAt = next, status = NoteStatus.SCHEDULED, snoozedUntil = null)
+            note.copy(triggerAt = next, status = NoteStatus.SCHEDULED, snoozedUntil = null, completedAt = null)
         } else {
-            note.copy(status = NoteStatus.IDLE, snoozedUntil = null)
+            note.copy(status = NoteStatus.IDLE, snoozedUntil = null, completedAt = now())
         }
         notes.update(closed)
         sync(closed, alert = false)
@@ -206,19 +229,9 @@ class NoteEngine(context: Context, db: AppDatabase) {
         notifier.syncGroupSummaries(groups)
     }
 
+    /** When a closed note should come back: its own time if it was shown early, else its next repeat. */
     private fun nextOccurrence(note: Note): Long? {
         val trigger = note.triggerAt ?: return null
-        if (note.repeat == RepeatRule.NONE) return null
-        var next = Instant.ofEpochMilli(trigger).atZone(ZoneId.systemDefault())
-        val now = now()
-        while (next.toInstant().toEpochMilli() <= now) {
-            next = when (note.repeat) {
-                RepeatRule.DAILY -> next.plusDays(1)
-                RepeatRule.WEEKLY -> next.plusWeeks(1)
-                RepeatRule.MONTHLY -> next.plusMonths(1)
-                RepeatRule.NONE -> return null
-            }
-        }
-        return next.toInstant().toEpochMilli()
+        return if (trigger > now()) trigger else nextOccurrence(trigger, note.repeat, now())
     }
 }

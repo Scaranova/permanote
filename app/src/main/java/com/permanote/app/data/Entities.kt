@@ -66,12 +66,16 @@ data class Note(
     val enabled: Boolean = true,
     val status: NoteStatus = NoteStatus.IDLE,
     val snoozedUntil: Long? = null,
+    /** Set when the note is closed for good (no repeat left). */
+    val completedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
 )
 
 val Note.effectiveTrigger: Long? get() = snoozedUntil ?: triggerAt
 
 val Note.isPinned: Boolean get() = dismissMode != DismissMode.SWIPE
+
+val Note.isDone: Boolean get() = status == NoteStatus.IDLE && completedAt != null
 
 class Converters {
     @TypeConverter
